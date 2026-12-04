@@ -26,8 +26,9 @@ function storedId() {
 
 let selectedId = storedId() || null;
 const optionForId = id => AVATAR_OPTIONS.find(option => option.id === id);
+const defaultOption = () => optionForId(ORIGINAL) || AVATAR_OPTIONS[0];
 export function getSelectedAvatarUrl() {
-  return (optionForId(selectedId) || AVATAR_OPTIONS[0])?.src || FALLBACK_SRC;
+  return (optionForId(selectedId) || defaultOption())?.src || FALLBACK_SRC;
 }
 
 function normalizeManifestOptions(value) {
@@ -40,7 +41,8 @@ function normalizeManifestOptions(value) {
     if (!/^\/avatars\/[^/?#]+\.(?:jpg|jpeg|png|webp)(?:\?v=[a-f0-9]{12})?$/i.test(item.src)) return false;
     seen.add(item.id);
     return true;
-  }).slice(0, 200).map(item => ({ id: item.id, src: item.src }));
+  }).slice(0, 200).map(item => ({ id: item.id, src: item.src,
+    title: typeof item.title === 'string' ? item.title.trim().slice(0, 100) : '' }));
 }
 
 export function initAvatarPicker({ chatRoot = document.getElementById('chat') } = {}) {
@@ -79,6 +81,7 @@ export function initAvatarPicker({ chatRoot = document.getElementById('chat') } 
   document.body.appendChild(overlay);
 
   const mainPhoto = overlay.querySelector('.rin-avatar-viewer__photo');
+  const photoTitle = overlay.querySelector('.rin-avatar-viewer__name');
   const filmstrip = overlay.querySelector('.rin-avatar-viewer__filmstrip');
   const counter = overlay.querySelector('.rin-avatar-viewer__count');
   const install = overlay.querySelector('.rin-avatar-viewer__install');
@@ -95,7 +98,7 @@ export function initAvatarPicker({ chatRoot = document.getElementById('chat') } 
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'rin-avatar-viewer__thumb';
-      button.setAttribute('aria-label', `Фото ${index + 1} из ${AVATAR_OPTIONS.length}`);
+      button.setAttribute('aria-label', option.title || `Фото ${index + 1} из ${AVATAR_OPTIONS.length}`);
       button.setAttribute('aria-current', 'false');
       const thumbnail = document.createElement('img');
       thumbnail.src = option.src;
@@ -129,6 +132,8 @@ export function initAvatarPicker({ chatRoot = document.getElementById('chat') } 
     viewedIndex = (index + AVATAR_OPTIONS.length) % AVATAR_OPTIONS.length;
     const option = AVATAR_OPTIONS[viewedIndex];
     if (mainPhoto.getAttribute('src') !== option.src) mainPhoto.src = option.src;
+    photoTitle.textContent = option.title || 'Рин Акихара';
+    mainPhoto.alt = option.title || 'Рин Акихара';
     counter.textContent = `${viewedIndex + 1} / ${AVATAR_OPTIONS.length}`;
     thumbs.forEach((button, i) => {
       button.classList.toggle('is-current', i === viewedIndex);
@@ -150,7 +155,7 @@ export function initAvatarPicker({ chatRoot = document.getElementById('chat') } 
       const previousViewed = AVATAR_OPTIONS[viewedIndex]?.id;
       AVATAR_OPTIONS = Object.freeze(options);
       if (!optionForId(selectedId)) {
-        selectedId = AVATAR_OPTIONS[0].id;
+        selectedId = defaultOption().id;
         try { localStorage.setItem(AVATAR_STORAGE_KEY, selectedId); } catch {}
       }
       refreshAvatars();
@@ -241,7 +246,7 @@ export function initAvatarPicker({ chatRoot = document.getElementById('chat') } 
   window.addEventListener('storage', event => {
     if (event.key !== AVATAR_STORAGE_KEY && event.key !== null) return;
     const stored = storedId();
-    selectedId = optionForId(stored)?.id || AVATAR_OPTIONS[0]?.id || null;
+    selectedId = optionForId(stored)?.id || defaultOption()?.id || null;
     refreshAvatars();
     if (!overlay.hidden) view(viewedIndex);
   });

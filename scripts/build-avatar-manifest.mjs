@@ -12,14 +12,15 @@ export async function buildAvatarManifest(projectRoot) {
     .filter(e => e.isFile() && !e.name.startsWith('.') &&
       e.name.length <= 160 && /\.(?:jpe?g|png|webp)$/i.test(e.name))
     .map(e => e.name)
-    .sort((a, b) => (a === 'rin-original.jpg' ? -1 : b === 'rin-original.jpg' ? 1 :
+    .sort((a, b) => (a === 'rin-original.jpg' ? 1 : b === 'rin-original.jpg' ? -1 :
       a.localeCompare(b, 'ru', { numeric: true, sensitivity: 'base' })))
     .slice(0, 200);
   if (!names.length) throw new Error('public/avatars: no JPG, PNG or WebP images. Deployment stopped.');
   const avatars = await Promise.all(names.map(async id => {
     const image = await readFile(resolve(folder, id));
     const digest = createHash('sha256').update(image).digest('hex').slice(0, 12);
-    return { id, src: `/avatars/${encodeURIComponent(id)}?v=${digest}` };
+    return { id, src: `/avatars/${encodeURIComponent(id)}?v=${digest}`,
+      ...(id === 'rin-original.jpg' ? { title: 'Рин оригинал' } : {}) };
   }));
   await writeFile(dest, JSON.stringify({ avatars }, null, 2) + '\n', 'utf8');
   return avatars;
