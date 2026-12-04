@@ -323,3 +323,37 @@ test('day check-in: keeps the first question and suppresses paraphrases without 
       [firstQuestion.content], firstQuestion.content);
   } finally { globalThis.fetch = previous; }
 });
+
+test('ordinary mode keeps a short backchannel reaction but leaves substantive follow-ups alone', async () => {
+  const priorFetch = globalThis.fetch;
+  const firstSentence = 'Мне понравилось, как одна небольшая деталь оживила описание.';
+  const expanded = firstSentence + ' Потом я ещё долго сравнивала варианты, хотя смысл уже был понятен.';
+  const fakeHistory = [
+    { role:'user', kind:'text', status:'complete', content:'Что было самым интересным в переводе?', id:'rhythm-start' },
+    { role:'assistant', kind:'text', status:'complete', content:'Я попробовала описать старый ткацкий станок словами мастера.', id:'rhythm-rin' }
+  ];
+  try {
+    for (const [i, text, history, expected, brief] of [
+      [0, 'Вот это интересно)', fakeHistory, firstSentence, true],
+      [1, 'Вот это интересно. А что именно изменилось?', fakeHistory, expanded, false],
+      [2, 'Вот это интересно)', [...fakeHistory, { role:'assistant', kind:'text', status:'complete',
+        content:'Хочешь, расскажу подробнее?', id:'rhythm-offer' }], expanded, false]
+    ]) {
+      let calls = 0;
+      let prompt = '';
+      globalThis.fetch = async (_url, options) => {
+        calls++;
+        prompt = String(JSON.parse(options.body).messages.at(-1).content);
+        return openAiResponse(mindTurn(expanded));
+      };
+      const requestId = 'rhythm-backchannel-' + i;
+      const res = createRes();
+      await chat.default(userRequest({ requestId, history: [...history,
+        {role:'user',kind:'text',status:'sent',requestId,id:requestId,content:text}] }), res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(calls, 1);
+      assert.equal(res.body.reply, expected);
+      assert.equal(prompt.includes('КОРОТКИЙ ОТКЛИК БЕЗ ЗАПРОСА'), brief);
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});

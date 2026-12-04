@@ -540,6 +540,13 @@ export default async function handler(req, res) {
       recentResponseDepths: priorRecentResponseDepths,
       recentMessageShapes: priorRecentMessageShapes
     });
+    // A standalone expression of interest is not the same as a follow-up request.
+    const previousRinText = fullHistory.findLast(item => item.role === 'assistant'
+      && ['text', 'voice'].includes(item.kind))?.content || '';
+    behaviorState.shortInterestReaction = !useResponses && !trigger && !gameSession && !isLong
+      && group.length === 1 && Boolean(previousRinText) && !previousRinText.includes('?')
+      && /^(?:(?:о|ну)[,!\s]+)?(?:(?:вот\s+это|это)\s+)?(?:интересно|любопытно)[\s.!…)]*$/iu.test(userTurn.trim());
+
     const kernelState = buildKernelState({
       requestId,
       userText: userTurn,
