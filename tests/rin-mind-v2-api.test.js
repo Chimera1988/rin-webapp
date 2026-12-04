@@ -271,3 +271,55 @@ test('memory queue and extraction preserve a correction at the end of a long use
     assert.equal(res.body.facts[0].value,'Казань');
   } finally {globalThis.fetch=previous;}
 });
+
+test('day check-in: keeps the first question and suppresses paraphrases without dropping Rin’s reply', async () => {
+  const previous = globalThis.fetch;
+  const minute = 60_000;
+  const now = Date.now();
+  const segments = texts => ({
+    responseDepth: 'normal', messageShape: texts.length > 1 ? 'split' : 'single',
+    segments: texts.map(text => ({ type: 'text', purpose: 'reply', stickerIntent: null, maxChars: 320, text }))
+  });
+  const evt = (role, content, i, { kind = 'text', ts = now - (20 - i) * minute } = {}) => ({
+    id: 'checkin-' + i, requestId: 'old-' + i, role, content, kind, status: 'complete', ts
+  });
+  const firstUser = evt('user', 'Доброе утро! Как твои дела?', 0);
+  const firstQuestion = evt('assistant', 'Я отдыхаю. Как у тебя проходит день?', 1, { kind: 'voice' });
+  const dayAnswer = evt('user', 'У меня выходной, день сегодня спокойный.', 2);
+  const history = [firstUser, firstQuestion, dayAnswer, evt('assistant', 'Можно не спешить.', 3),
+    evt('user', 'Так и сделаю.', 4), evt('assistant', 'Я пока дочитаю главу.', 5)];
+  let modelTexts, calls;
+  globalThis.fetch = async () => {
+    calls++;
+    return openAiResponse(mindTurn('', {
+      question: { mode: 'natural', reason: 'reciprocal_interest:user_day' },
+      delivery: segments(modelTexts)
+    }));
+  };
+  async function check(id, userText, earlier, generated, expected) {
+    calls = 0;
+    modelTexts = generated;
+    const requestId = 'checkin-' + id;
+    const user = { ...evt('user', userText, 20, { ts: now }), id: requestId, status: 'sent', requestId };
+    const res = createRes();
+    await chat.default(userRequest({ requestId, history: [...earlier, user] }), res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(calls, 1);
+    assert.equal(res.body.reply, expected);
+    assert.deepEqual(res.body.deliveryPlan.segments.map(item => item.text), expected.split('\n\n'));
+  }
+  try {
+    await check('first', firstUser.content, [], [firstQuestion.content], firstQuestion.content);
+    const weekReply = 'На неделе я успела закончить перевод.';
+    const weekRepeat = weekReply + ' Твой выходной всё ещё проходит спокойно?';
+    await check('week', 'Как у тебя прошла неделя?', history, [weekRepeat], weekReply);
+    await check('separate', 'Как ты себя чувствуешь?', [...history, evt('assistant', weekRepeat, 6), evt('user', 'Всё так же.', 7)],
+      ['Сегодня я в хорошем настроении.', 'У тебя спокойствие ещё сохраняется?'], 'Сегодня я в хорошем настроении.');
+    const freshQuestion = 'Хорошо. Какой фильм ты выбрал?';
+    await check('new-topic', 'Как ты себя чувствуешь?', history, [freshQuestion], freshQuestion);
+    await check('changed', 'Теперь всё изменилось, срочно вызвали на работу.', history,
+      ['А как у тебя сейчас день проходит?'], 'А как у тебя сейчас день проходит?');
+    await check('old', 'Как дела?', [firstUser, firstQuestion, dayAnswer].map(ev => ({ ...ev, ts: ev.ts - 120 * minute })),
+      [firstQuestion.content], firstQuestion.content);
+  } finally { globalThis.fetch = previous; }
+});

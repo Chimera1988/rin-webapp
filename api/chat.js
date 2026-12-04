@@ -21,6 +21,7 @@ import { inspectSharedSymbols } from '../lib/cognition/shared-symbols.js';
 import { buildDriveState } from '../lib/cognition/drive-state.js';
 import { inspectLifeNovelty } from '../lib/cognition/life-texture.js';
 import { stabilizeTurn } from '../lib/cognition/turn-stabilizer.js';
+import { recentAnsweredDayCheckIn, guardAnsweredDayCheckIn } from '../lib/cognition/day-check-in.js';
 import { inspectIntentLifecycle } from '../lib/cognition/intent-policy.js';
 import {
   buildDeterministicConversationFallback,
@@ -552,6 +553,11 @@ export default async function handler(req, res) {
       conversationState,
       stickerState
     });
+    const answeredDayCheckIn = !trigger && !gameSession && recentAnsweredDayCheckIn(fullHistory);
+    if (answeredDayCheckIn && kernelState.reciprocity.reciprocalQuestionExpected) {
+      kernelState.reciprocity = { ...kernelState.reciprocity,
+        reciprocalQuestionExpected: false, reciprocalQuestionReason: null, questionAnchor: null };
+    }
     // Source-qualified cloud recall supplies evidence, never a personality decision.
     // A bounded timeout is explicit in diagnostics; it is NOT equivalent to a search miss.
     // No recalls on proactive/sleep turns. The local diary is untouched on failure.
@@ -612,7 +618,7 @@ export default async function handler(req, res) {
     });
     const expressionNovelty = inspectExpressionNovelty(fullHistory);
     const staleJokeMotifs = trigger ? [] : repeatedMotifCandidates(fullHistory, userTurn);
-    const mindState = { ...kernelState, gameSession, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
+    const mindState = { ...kernelState, gameSession, answeredDayCheckIn, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
     const prompt = buildRinMindPrompt({
       profile,
       state: mindState,
@@ -852,6 +858,8 @@ export default async function handler(req, res) {
     // The model remains the sole owner of intention and style; this only blocks
     // one ungrounded factual assertion from being promoted to shared memory.
     mindTurn.realization.segments = guardUnsupportedSharedCompletion(mindTurn.realization.segments, kernelState.innerLife?.eventEvidence);
+    if (answeredDayCheckIn) mindTurn = guardAnsweredDayCheckIn(mindTurn,
+      () => makeFallbackMindTurn({ userText: userTurn, behaviorState }));
     const deliveryPlan = await buildDeliveryPlan({
       requestId,
       decision: mindTurn.decision,
