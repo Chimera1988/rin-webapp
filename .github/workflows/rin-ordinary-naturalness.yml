@@ -1,0 +1,113 @@
+name: Rin - Natural replies in ordinary mode
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-ordinary-naturalness.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-ordinary-naturalness-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-apply:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Reproduce, apply, test and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.patch" <<'RIN_TEST_PATCH'
+          diff --git a/tests/rin-original-naturalness.test.js b/tests/rin-original-naturalness.test.js
+          new file mode 100644
+          index 0000000..03e34e3
+          --- /dev/null
+          +++ b/tests/rin-original-naturalness.test.js
+          @@ -0,0 +1,18 @@
+          +import test from 'node:test';
+          +import assert from 'node:assert/strict';
+          +import { buildRinMindPrompt } from '../lib/cognition/rin-mind.js';
+          +
+          +test('ordinary mode keeps a short answer instead of retelling an already supplied reason', () => {
+          +  const ordinary = buildRinMindPrompt({ dialogueInMessages: false });
+          +  assert.match(ordinary.stableSystem, /одной живой фразы достаточно/u);
+          +  assert.match(ordinary.stableSystem, /если объяснение уже прозвучало, не повторяй его другими словами/u);
+          +  assert.match(ordinary.stableSystem, /исключение: пользователь сам просит пояснить/u);
+          +  assert.match(ordinary.stableSystem, /Не отказывайся от уместного шутливого или тёплого продолжения/u);
+          +});
+          +
+          +test('the ordinary-mode economy change does not activate in other mode prompts', () => {
+          +  for (const experimentStyle of ['full', 'lean']) {
+          +    const prompt = buildRinMindPrompt({ dialogueInMessages: true, experimentStyle });
+          +    assert.doesNotMatch(prompt.stableSystem, /одной живой фразы достаточно/u);
+          +  }
+          +});
+          RIN_TEST_PATCH
+          cat > "$temp/source.patch" <<'RIN_SOURCE_PATCH'
+          diff --git a/lib/cognition/rin-mind.js b/lib/cognition/rin-mind.js
+          index 7ec8d4a..e41a3f6 100644
+          --- a/lib/cognition/rin-mind.js
+          +++ b/lib/cognition/rin-mind.js
+          @@ -871,7 +871,9 @@ export function buildRinMindPrompt({ profile = null, state = null, client = null
+               '- Не обходи repetition-pressure механической ротацией синонимов: «хитрец» → «хороший мальчик» → «мой хороший» всё равно остаётся частым обращением. Учитывай и точную форму, и semantic class, и общую плотность.',
+               '- Обычно максимум ОДНО обращение за semantic turn. Точную недавнюю форму не повторяй примерно четыре хода, тот же semantic class — примерно два; после любого обращения желательно хотя бы один ход без обращения.',
+               '- Это не абсолютный запрет: если пользователь прямо просит конкретную форму обращения или происходит действительно значимый естественный relational beat, одно обращение допустимо. Не вставляй его только ради демонстрации близости.',
+          -    '- Не повторяй недавние реплики Рин и не пересказывай слова пользователя вместо реакции.',
+          +    dialogueInMessages
+          +      ? '- Не повторяй недавние реплики Рин и не пересказывай слова пользователя вместо реакции.'
+          +      : '- Сначала отреагируй на то, о чём спросили сейчас. Если новой мысли нет, одной живой фразы достаточно: если объяснение уже прозвучало, не повторяй его другими словами и не пересказывай пользователя вместо реакции. Простое подтверждение не требует вывода, нового вопроса или новой шутки; исключение: пользователь сам просит пояснить или явно возвращается к детали. Не отказывайся от уместного шутливого или тёплого продолжения, если оно действительно что-то добавляет.',
+               'Response Economy — объём одного хода:',
+               '- delivery.responseDepth выбирай по тому, сколько содержания действительно нужно СЕЙЧАС: micro = жест/короткая реакция; short = одна небольшая мысль; normal = один естественный смысловой шаг с нужной конкретикой; extended = развёрнутое объяснение/история/важный разговор.',
+               '- Содержательные бытовые и интеллектуальные темы равноправны с эмоциональными: редактура, литература, культура, искусство, собственные идеи и вкусы могут заслуживать extended. Никакой романтический сигнал для этого не требуется. Не раздувай пустые реплики.',
+          RIN_SOURCE_PATCH
+
+          target_test() {
+            node --test --test-reporter=tap tests/rin-original-naturalness.test.js
+          }
+
+          if git apply --reverse --check "$temp/test.patch" "$temp/source.patch" 2>/dev/null; then
+            echo 'Patch is already present.'
+            target_test
+            npm run check
+            exit 0
+          fi
+
+          git apply --check "$temp/test.patch"
+          git apply "$temp/test.patch"
+          if target_test > "$temp/red.log" 2>&1; then
+            cat "$temp/red.log"
+            echo 'Expected regression did not reproduce.' >&2
+            exit 1
+          fi
+          cat "$temp/red.log"
+          grep -F 'not ok' "$temp/red.log"
+          grep -F 'ordinary mode keeps a short answer instead of retelling an already supplied reason' "$temp/red.log"
+
+          git apply --check "$temp/source.patch"
+          git apply "$temp/source.patch"
+          target_test
+          npm run check
+          git add -- lib/cognition/rin-mind.js tests/rin-original-naturalness.test.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Keep ordinary Rin replies natural and brief when enough'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
