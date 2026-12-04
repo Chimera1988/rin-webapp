@@ -1,0 +1,272 @@
+name: Rin - Keep answered check-ins closed
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-answered-check-in.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-answered-check-in-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-apply:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Reproduce, apply, test and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.patch" <<'RIN_TEST_PATCH'
+          diff --git a/tests/rin-mind-v2-api.test.js b/tests/rin-mind-v2-api.test.js
+          index 8168f00..f6ce8f2 100644
+          --- a/tests/rin-mind-v2-api.test.js
+          +++ b/tests/rin-mind-v2-api.test.js
+          @@ -271,3 +271,55 @@ test('memory queue and extraction preserve a correction at the end of a long use
+               assert.equal(res.body.facts[0].value,'Казань');
+             } finally {globalThis.fetch=previous;}
+           });
+          +
+          +test('day check-in: keeps the first question and suppresses paraphrases without dropping Rin’s reply', async () => {
+          +  const previous = globalThis.fetch;
+          +  const minute = 60_000;
+          +  const now = Date.now();
+          +  const segments = texts => ({
+          +    responseDepth: 'normal', messageShape: texts.length > 1 ? 'split' : 'single',
+          +    segments: texts.map(text => ({ type: 'text', purpose: 'reply', stickerIntent: null, maxChars: 320, text }))
+          +  });
+          +  const evt = (role, content, i, { kind = 'text', ts = now - (20 - i) * minute } = {}) => ({
+          +    id: 'checkin-' + i, requestId: 'old-' + i, role, content, kind, status: 'complete', ts
+          +  });
+          +  const firstUser = evt('user', 'Доброе утро! Как твои дела?', 0);
+          +  const firstQuestion = evt('assistant', 'Я отдыхаю. Как у тебя проходит день?', 1, { kind: 'voice' });
+          +  const dayAnswer = evt('user', 'У меня выходной, день сегодня спокойный.', 2);
+          +  const history = [firstUser, firstQuestion, dayAnswer, evt('assistant', 'Можно не спешить.', 3),
+          +    evt('user', 'Так и сделаю.', 4), evt('assistant', 'Я пока дочитаю главу.', 5)];
+          +  let modelTexts, calls;
+          +  globalThis.fetch = async () => {
+          +    calls++;
+          +    return openAiResponse(mindTurn('', {
+          +      question: { mode: 'natural', reason: 'reciprocal_interest:user_day' },
+          +      delivery: segments(modelTexts)
+          +    }));
+          +  };
+          +  async function check(id, userText, earlier, generated, expected) {
+          +    calls = 0;
+          +    modelTexts = generated;
+          +    const requestId = 'checkin-' + id;
+          +    const user = { ...evt('user', userText, 20, { ts: now }), id: requestId, status: 'sent', requestId };
+          +    const res = createRes();
+          +    await chat.default(userRequest({ requestId, history: [...earlier, user] }), res);
+          +    assert.equal(res.statusCode, 200);
+          +    assert.equal(calls, 1);
+          +    assert.equal(res.body.reply, expected);
+          +    assert.deepEqual(res.body.deliveryPlan.segments.map(item => item.text), expected.split('\n\n'));
+          +  }
+          +  try {
+          +    await check('first', firstUser.content, [], [firstQuestion.content], firstQuestion.content);
+          +    const weekReply = 'На неделе я успела закончить перевод.';
+          +    const weekRepeat = weekReply + ' Твой выходной всё ещё проходит спокойно?';
+          +    await check('week', 'Как у тебя прошла неделя?', history, [weekRepeat], weekReply);
+          +    await check('separate', 'Как ты себя чувствуешь?', [...history, evt('assistant', weekRepeat, 6), evt('user', 'Всё так же.', 7)],
+          +      ['Сегодня я в хорошем настроении.', 'У тебя спокойствие ещё сохраняется?'], 'Сегодня я в хорошем настроении.');
+          +    const freshQuestion = 'Хорошо. Какой фильм ты выбрал?';
+          +    await check('new-topic', 'Как ты себя чувствуешь?', history, [freshQuestion], freshQuestion);
+          +    await check('changed', 'Теперь всё изменилось, срочно вызвали на работу.', history,
+          +      ['А как у тебя сейчас день проходит?'], 'А как у тебя сейчас день проходит?');
+          +    await check('old', 'Как дела?', [firstUser, firstQuestion, dayAnswer].map(ev => ({ ...ev, ts: ev.ts - 120 * minute })),
+          +      [firstQuestion.content], firstQuestion.content);
+          +  } finally { globalThis.fetch = previous; }
+          +});
+          RIN_TEST_PATCH
+          cat > "$temp/source.patch" <<'RIN_SOURCE_PATCH'
+          diff --git a/api/chat.js b/api/chat.js
+          index 5ee4680..f7b1cef 100644
+          --- a/api/chat.js
+          +++ b/api/chat.js
+          @@ -21,6 +21,7 @@ import { inspectSharedSymbols } from '../lib/cognition/shared-symbols.js';
+           import { buildDriveState } from '../lib/cognition/drive-state.js';
+           import { inspectLifeNovelty } from '../lib/cognition/life-texture.js';
+           import { stabilizeTurn } from '../lib/cognition/turn-stabilizer.js';
+          +import { recentAnsweredDayCheckIn, guardAnsweredDayCheckIn } from '../lib/cognition/day-check-in.js';
+           import { inspectIntentLifecycle } from '../lib/cognition/intent-policy.js';
+           import {
+             buildDeterministicConversationFallback,
+          @@ -552,6 +553,11 @@ export default async function handler(req, res) {
+                 conversationState,
+                 stickerState
+               });
+          +    const answeredDayCheckIn = !trigger && !gameSession && recentAnsweredDayCheckIn(fullHistory);
+          +    if (answeredDayCheckIn && kernelState.reciprocity.reciprocalQuestionExpected) {
+          +      kernelState.reciprocity = { ...kernelState.reciprocity,
+          +        reciprocalQuestionExpected: false, reciprocalQuestionReason: null, questionAnchor: null };
+          +    }
+               // Source-qualified cloud recall supplies evidence, never a personality decision.
+               // A bounded timeout is explicit in diagnostics; it is NOT equivalent to a search miss.
+               // No recalls on proactive/sleep turns. The local diary is untouched on failure.
+          @@ -612,7 +618,7 @@ export default async function handler(req, res) {
+               });
+               const expressionNovelty = inspectExpressionNovelty(fullHistory);
+               const staleJokeMotifs = trigger ? [] : repeatedMotifCandidates(fullHistory, userTurn);
+          -    const mindState = { ...kernelState, gameSession, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
+          +    const mindState = { ...kernelState, gameSession, answeredDayCheckIn, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
+               const prompt = buildRinMindPrompt({
+                 profile,
+                 state: mindState,
+          @@ -852,6 +858,8 @@ export default async function handler(req, res) {
+               // The model remains the sole owner of intention and style; this only blocks
+               // one ungrounded factual assertion from being promoted to shared memory.
+               mindTurn.realization.segments = guardUnsupportedSharedCompletion(mindTurn.realization.segments, kernelState.innerLife?.eventEvidence);
+          +    if (answeredDayCheckIn) mindTurn = guardAnsweredDayCheckIn(mindTurn,
+          +      () => makeFallbackMindTurn({ userText: userTurn, behaviorState }));
+               const deliveryPlan = await buildDeliveryPlan({
+                 requestId,
+                 decision: mindTurn.decision,
+          diff --git a/lib/cognition/day-check-in.js b/lib/cognition/day-check-in.js
+          new file mode 100644
+          index 0000000..d6fc060
+          --- /dev/null
+          +++ b/lib/cognition/day-check-in.js
+          @@ -0,0 +1,76 @@
+          +import { normalizeTurnDecision } from './turn-decision.js';
+          +
+          +const RECENT_MS = 30 * 60_000;
+          +// Match only casual present-day check-ins, not plans, specific events or feelings in general.
+          +const DAY = /(?:^|[^\p{L}])(?:день|выходн\p{L}*)(?=$|[^\p{L}])/iu;
+          +const USER_DAY = /(?:у тебя|тво(?:й|я|[её]|и))/iu;
+          +const DAY_CHECK = /(?:как[^.!?]{0,40}(?:день|выходн|проходит)|(?:день|выходн)[^.!?]{0,40}(?:как|проходит|держит|спокойн))/iu;
+          +const CONTINUED_CALM = /(?:у тебя|тво[её])[^.!?]{0,45}спокойств[^.!?]{0,40}(?:держится|сохраняется|осталось)/iu;
+          +const DAY_STATE = /(?:тихо|спокойно|хорошо|нормально|тяжело|суетно|без спешки|занят|на работе|отдыхаю|выходной)/iu;
+          +const SELF = /(?:^|[^\p{L}])(?:у меня|мой|мне|я)(?=$|[^\p{L}])/iu;
+          +const REOPEN = /(?:вс[её]|день|планы|обстановка|ситуация)\s+(?:вдруг\s+|теперь\s+)?(?:изменил\p{L}*|поменял\p{L}*)|(?:срочно|внезапно)\s+вызвали|(?:больше\s+не|уже\s+не)\s+(?:так\s+)?(?:спокойно|тихо)/iu;
+          +const OTHER_TIME_OR_TOPIC = /(?:вчера|завтра|на прошл|на следующ|будет|план\p{L}*|(?:что|чем)\s+дела\p{L}*)/iu;
+          +const sentences = text => String(text || '').match(/[^.!?…]+(?:[.!?…]+|$)|[.!?…]+/gu) || [];
+          +
+          +function isDayCheckIn(sentence) {
+          +  return sentence.includes('?') && !OTHER_TIME_OR_TOPIC.test(sentence)
+          +    && (CONTINUED_CALM.test(sentence) || (DAY.test(sentence) && USER_DAY.test(sentence) && DAY_CHECK.test(sentence)));
+          +}
+          +
+          +export function recentAnsweredDayCheckIn(history = [], now = Date.now()) {
+          +  let awaiting = false;
+          +  let answered = false;
+          +  for (const row of history.slice(-24)) {
+          +    const ts = Number(row.ts);
+          +    if (!Number.isFinite(ts) || ts <= 0 || ts > now || now - ts > RECENT_MS) continue;
+          +    if (row.role === 'assistant' && ['text', 'voice'].includes(row.kind || 'text')
+          +        && sentences(row.content).some(isDayCheckIn)) {
+          +      awaiting = !answered;
+          +    } else if (row.role === 'user') {
+          +      const content = String(row.content || '');
+          +      if (REOPEN.test(content)) { awaiting = false; answered = false; }
+          +      else if (awaiting && !content.includes('?') && DAY_STATE.test(content)
+          +        && (SELF.test(content) || DAY.test(content) || /^(?:тихо|спокойно|нормально|хорошо|тяжело|отдыхаю|занят)[^\p{L}]*$/iu.test(content.trim()))) {
+          +        answered = true;
+          +        awaiting = false;
+          +      } else if (awaiting) awaiting = false;
+          +    }
+          +  }
+          +  return answered;
+          +}
+          +
+          +// Keep decision/delivery/realization aligned so a dropped question-only beat
+          +// doesn't shift another bubble, end the turn, or get voiced later on.
+          +export function guardAnsweredDayCheckIn(turn, fallbackTurn) {
+          +  const planned = [];
+          +  const realized = [];
+          +  let index = 0;
+          +  let removed = false;
+          +  for (const segment of turn.decision.delivery.segments) {
+          +    if (segment.type !== 'text') { planned.push(segment); continue; }
+          +    const original = turn.realization.segments[index++];
+          +    if (!original) continue;
+          +    const pieces = sentences(original.text);
+          +    const kept = pieces.filter(piece => !isDayCheckIn(piece));
+          +    if (kept.length === pieces.length) {
+          +      planned.push(segment);
+          +      realized.push(original);
+          +      continue;
+          +    }
+          +    removed = true;
+          +    const text = kept.join('').trim();
+          +    if (text) { planned.push(segment); realized.push({ ...original, text }); }
+          +  }
+          +  if (!removed) return turn;
+          +  if (!planned.length) return fallbackTurn();
+          +  const decision = normalizeTurnDecision({
+          +    ...turn.decision,
+          +    question: realized.some(segment => segment.text.includes('?')) ? turn.decision.question : { mode: 'none', reason: null },
+          +    delivery: {
+          +      ...turn.decision.delivery,
+          +      messageShape: realized.length > 1 ? 'split' : 'single',
+          +      segments: planned
+          +    }
+          +  }, { source: turn.decision.source });
+          +  return { ...turn, decision, realization: { ...turn.realization, segments: realized } };
+          +}
+          diff --git a/lib/cognition/rin-mind.js b/lib/cognition/rin-mind.js
+          index ce61d84..7ec8d4a 100644
+          --- a/lib/cognition/rin-mind.js
+          +++ b/lib/cognition/rin-mind.js
+          @@ -972,6 +972,9 @@ export function buildRinMindPrompt({ profile = null, state = null, client = null
+               state?.reciprocity?.attentionOpportunity
+                 ? `- ВЗАИМНОЕ ВНИМАНИЕ: pressure=${Number(state.reciprocity.attentionPressure || 0)}/100; reason=${clean(state.reciprocity.attentionReason, 80) || 'attention_balance'}; anchor=${clean(state.reciprocity.attentionAnchor?.text, 260) || 'общее состояние пользователя'}. Если текущий beat допускает, естественно верни внимание к пользователю — вопросом, callback или наблюдением. Это не квота.`
+                 : '',
+          +    state?.answeredDayCheckIn
+          +      ? '- Пользователь уже ответил, как проходит его текущий день. Не проверяй его день или спокойствие снова, даже другими словами. Ответь на его текущий вопрос; новый вопрос допустим только о действительно новой детали.'
+          +      : '',
+               state?.reciprocity?.reciprocalQuestionExpected
+                 ? `- ВСТРЕЧНЫЙ ВОПРОС УМЕСТЕН: reason=${clean(state.reciprocity.reciprocalQuestionReason, 80)}; anchor=${clean(state.reciprocity.questionAnchor, 260)}. После ответа по существу выбери question.mode=natural, если сильная граница вопросов не запрещает.`
+                 : '',
+          RIN_SOURCE_PATCH
+
+          target_test() {
+            node --test --test-reporter=tap --test-name-pattern='day check-in' tests/rin-mind-v2-api.test.js
+          }
+
+          if git apply --reverse --check "$temp/test.patch" "$temp/source.patch" 2>/dev/null; then
+            echo 'Patch is already present.'
+            target_test
+            npm run check
+            exit 0
+          fi
+
+          git apply --check "$temp/test.patch"
+          git apply "$temp/test.patch"
+          if target_test > "$temp/red.log" 2>&1; then
+            cat "$temp/red.log"
+            echo 'Expected regression did not reproduce.' >&2
+            exit 1
+          fi
+          cat "$temp/red.log"
+          grep -F 'not ok' "$temp/red.log"
+          grep -F 'Твой выходной всё ещё проходит спокойно?' "$temp/red.log"
+
+          git apply --check "$temp/source.patch"
+          git apply "$temp/source.patch"
+          target_test
+          npm run check
+          git add -- api/chat.js lib/cognition/day-check-in.js lib/cognition/rin-mind.js tests/rin-mind-v2-api.test.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Stop re-asking answered day check-ins'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
