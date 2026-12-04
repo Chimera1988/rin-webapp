@@ -1,0 +1,90 @@
+name: Rin - Replace avatar gallery
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-avatar-gallery-six.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-avatar-gallery-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Replace gallery, run checks, and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=.github/workflows/rin-gallery-source.zip
+          if [[ ! -f "$bundle" ]]; then
+            echo 'No staging bundle remains; no changes.'
+            exit 0
+          fi
+          printf '%s  %s\n' '303142323c8c31d1942009f8cc42a868c8f95f8ae32f4bceac9991a3abe47d91' "$bundle" | sha256sum --check
+          python3 - "$bundle" <<'PY'
+          import json, hashlib, sys, zipfile
+          from pathlib import Path
+          new = json.loads("[{\"n\":\"rin-01-cafe.jpg\",\"digest\":\"081455132110396472e2abde0da26f7dc76ed4588df75fb639db1b1ba5afd696\",\"size\":176028},{\"n\":\"rin-02-walk.jpg\",\"digest\":\"e70198c792e120ad7a75c2254b9b32e3f6189e7959e079f33bf8667dc2ebd380\",\"size\":167927},{\"n\":\"rin-03-home-selfie.jpg\",\"digest\":\"60116f58ae0de43856dd59b3045a22714ee3292ae9c555e2a48c533c9dee6555\",\"size\":171341},{\"n\":\"rin-04-morning-tea.jpg\",\"digest\":\"8b10a7219467ec2a0b3ff19c490aab31206ff006cb40210200df75590f3da099\",\"size\":195612},{\"n\":\"rin-05-sleepy-selfie.jpg\",\"digest\":\"6764f0276c4a06576a507c6ae66d8ed00ab9b62716a1fdec378a36a7d91858c5\",\"size\":183409},{\"n\":\"rin-original.jpg\",\"digest\":\"0c672c6e3a0865bff6144b1a4db76e1dd376f42d8440305e2bed2f3839114bc4\",\"size\":104017}]")
+          expected_old = set(["rin-cozy-evening.jpg","rin-evening-coffee.jpg","rin-late-work.jpg","rin-morning-coffee.jpg","rin-original.jpg","rin-quiet-night.jpg","rin-relaxed-bedtime.jpg","rin-sleepy-yawn.jpg"])
+          folder = Path("public/avatars")
+          actual_old = {p.name for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".jpg",".jpeg",".png",".webp"}}
+          assert actual_old == expected_old, f"Unexpected prior gallery: {sorted(actual_old)}"
+          sources = json.loads("[[\"scripts/build-avatar-manifest.mjs\",[[\"a === 'rin-original.jpg' ? -1 : b === 'rin-original.jpg' ? 1\",\"a === 'rin-original.jpg' ? 1 : b === 'rin-original.jpg' ? -1\"],[\"return { id, src: `/avatars/${encodeURIComponent(id)}?v=${digest}` };\",\"return { id, src: `/avatars/${encodeURIComponent(id)}?v=${digest}`,\\n      ...(id === 'rin-original.jpg' ? { title: 'Рин оригинал' } : {}) };\"]]],[\"public/js/avatar_picker.js\",[[\"const optionForId = id => AVATAR_OPTIONS.find(option => option.id === id);\",\"const optionForId = id => AVATAR_OPTIONS.find(option => option.id === id);\\nconst defaultOption = () => optionForId(ORIGINAL) || AVATAR_OPTIONS[0];\"],[\"optionForId(selectedId) || AVATAR_OPTIONS[0]\",\"optionForId(selectedId) || defaultOption()\"],[\".map(item => ({ id: item.id, src: item.src }));\",\".map(item => ({ id: item.id, src: item.src,\\n    title: typeof item.title === 'string' ? item.title.trim().slice(0, 100) : '' }));\"],[\"const mainPhoto = overlay.querySelector('.rin-avatar-viewer__photo');\",\"const mainPhoto = overlay.querySelector('.rin-avatar-viewer__photo');\\n  const photoTitle = overlay.querySelector('.rin-avatar-viewer__name');\"],[\"button.setAttribute('aria-label', `Фото ${index + 1} из ${AVATAR_OPTIONS.length}`);\",\"button.setAttribute('aria-label', option.title || `Фото ${index + 1} из ${AVATAR_OPTIONS.length}`);\"],[\"if (mainPhoto.getAttribute('src') !== option.src) mainPhoto.src = option.src;\",\"if (mainPhoto.getAttribute('src') !== option.src) mainPhoto.src = option.src;\\n    photoTitle.textContent = option.title || 'Рин Акихара';\\n    mainPhoto.alt = option.title || 'Рин Акихара';\"],[\"selectedId = AVATAR_OPTIONS[0].id;\",\"selectedId = defaultOption().id;\"],[\"selectedId = optionForId(stored)?.id || AVATAR_OPTIONS[0]?.id || null;\",\"selectedId = optionForId(stored)?.id || defaultOption()?.id || null;\"]]]]")
+          edited = {}
+          for path, changes in sources:
+              p = Path(path)
+              text = p.read_text(encoding="utf-8")
+              for before, after in changes:
+                  assert text.count(before) == 1, f"Unexpected markup in {path}"
+                  text = text.replace(before, after, 1)
+              edited[p] = text
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              assert sorted(archive.namelist()) == sorted(e["n"] for e in new)
+              for entry in new:
+                  data = archive.read(entry["n"])
+                  assert len(data) == entry["size"] and hashlib.sha256(data).hexdigest() == entry["digest"]
+                  assert data[:3] == b"\xff\xd8\xff" and data[-2:] == b"\xff\xd9"
+                  (folder / entry["n"]).write_bytes(data)
+          for name in expected_old - {e["n"] for e in new}:
+              (folder / name).unlink()
+          for path,text in edited.items():
+              path.write_text(text, encoding="utf-8")
+          PY
+          node --check public/js/avatar_picker.js
+          node scripts/build-avatar-manifest.mjs
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          import { createHash } from 'node:crypto';
+          const gallery = JSON.parse(await readFile('public/avatars.json', 'utf8')).avatars;
+          assert.deepEqual(gallery.map(x => x.id), ["rin-01-cafe.jpg","rin-02-walk.jpg","rin-03-home-selfie.jpg","rin-04-morning-tea.jpg","rin-05-sleepy-selfie.jpg","rin-original.jpg"]);
+          assert.equal(gallery.at(-1).title, 'Рин оригинал');
+          for (const { id, src } of gallery) {
+            const sha = createHash('sha256').update(await readFile('public/avatars/' + id)).digest('hex').slice(0, 12);
+            assert.equal(src, '/avatars/' + id + '?v=' + sha);
+          }
+          console.log('Verified six versioned images, with Рин оригинал sixth.');
+          JS
+          npm run check
+          git rm -- "$bundle"
+          git add -A -- public/avatars scripts/build-avatar-manifest.mjs public/js/avatar_picker.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Replace Rin avatar gallery with the six selected portraits'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
