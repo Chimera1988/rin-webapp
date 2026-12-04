@@ -1,0 +1,198 @@
+name: Rin - Natural backchannel rhythm
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-ordinary-backchannel-rhythm.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-ordinary-backchannel-rhythm-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-apply:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Reproduce, apply, test and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.patch" <<'RIN_TEST_PATCH'
+          diff --git a/tests/rin-mind-v2-api.test.js b/tests/rin-mind-v2-api.test.js
+          index f6ce8f2..046b579 100644
+          --- a/tests/rin-mind-v2-api.test.js
+          +++ b/tests/rin-mind-v2-api.test.js
+          @@ -323,3 +323,37 @@ test('day check-in: keeps the first question and suppresses paraphrases without
+                 [firstQuestion.content], firstQuestion.content);
+             } finally { globalThis.fetch = previous; }
+           });
+          +
+          +test('ordinary mode keeps a short backchannel reaction but leaves substantive follow-ups alone', async () => {
+          +  const priorFetch = globalThis.fetch;
+          +  const firstSentence = 'Мне понравилось, как одна небольшая деталь оживила описание.';
+          +  const expanded = firstSentence + ' Потом я ещё долго сравнивала варианты, хотя смысл уже был понятен.';
+          +  const fakeHistory = [
+          +    { role:'user', kind:'text', status:'complete', content:'Что было самым интересным в переводе?', id:'rhythm-start' },
+          +    { role:'assistant', kind:'text', status:'complete', content:'Я попробовала описать старый ткацкий станок словами мастера.', id:'rhythm-rin' }
+          +  ];
+          +  try {
+          +    for (const [i, text, history, expected, brief] of [
+          +      [0, 'Вот это интересно)', fakeHistory, firstSentence, true],
+          +      [1, 'Вот это интересно. А что именно изменилось?', fakeHistory, expanded, false],
+          +      [2, 'Вот это интересно)', [...fakeHistory, { role:'assistant', kind:'text', status:'complete',
+          +        content:'Хочешь, расскажу подробнее?', id:'rhythm-offer' }], expanded, false]
+          +    ]) {
+          +      let calls = 0;
+          +      let prompt = '';
+          +      globalThis.fetch = async (_url, options) => {
+          +        calls++;
+          +        prompt = String(JSON.parse(options.body).messages.at(-1).content);
+          +        return openAiResponse(mindTurn(expanded));
+          +      };
+          +      const requestId = 'rhythm-backchannel-' + i;
+          +      const res = createRes();
+          +      await chat.default(userRequest({ requestId, history: [...history,
+          +        {role:'user',kind:'text',status:'sent',requestId,id:requestId,content:text}] }), res);
+          +      assert.equal(res.statusCode, 200);
+          +      assert.equal(calls, 1);
+          +      assert.equal(res.body.reply, expected);
+          +      assert.equal(prompt.includes('КОРОТКИЙ ОТКЛИК БЕЗ ЗАПРОСА'), brief);
+          +    }
+          +  } finally { globalThis.fetch = priorFetch; }
+          +});
+          RIN_TEST_PATCH
+          cat > "$temp/source.patch" <<'RIN_SOURCE_PATCH'
+          diff --git a/api/chat.js b/api/chat.js
+          index f7b1cef..31f62ec 100644
+          --- a/api/chat.js
+          +++ b/api/chat.js
+          @@ -540,6 +540,13 @@ export default async function handler(req, res) {
+                 recentResponseDepths: priorRecentResponseDepths,
+                 recentMessageShapes: priorRecentMessageShapes
+               });
+          +    // A standalone expression of interest is not the same as a follow-up request.
+          +    const previousRinText = fullHistory.findLast(item => item.role === 'assistant'
+          +      && ['text', 'voice'].includes(item.kind))?.content || '';
+          +    behaviorState.shortInterestReaction = !useResponses && !trigger && !gameSession && !isLong
+          +      && group.length === 1 && Boolean(previousRinText) && !previousRinText.includes('?')
+          +      && /^(?:(?:о|ну)[,!\s]+)?(?:(?:вот\s+это|это)\s+)?(?:интересно|любопытно)[\s.!…)]*$/iu.test(userTurn.trim());
+          +
+               const kernelState = buildKernelState({
+                 requestId,
+                 userText: userTurn,
+          diff --git a/lib/cognition/rin-mind.js b/lib/cognition/rin-mind.js
+          index e41a3f6..454cc33 100644
+          --- a/lib/cognition/rin-mind.js
+          +++ b/lib/cognition/rin-mind.js
+          @@ -992,6 +992,9 @@ export function buildRinMindPrompt({ profile = null, state = null, client = null
+               behavior?.topicProgress?.completed
+                 ? `- ЗАВЕРШЁННОЕ ДЕЛО: пользователь прямо сказал, что закончил. ${behavior.topicProgress.reasserted ? 'Это повторная поправка: признай факт один раз и прекрати развивать прежнее ошибочное предположение.' : 'Считай дело завершённым и переключайся по его новому смыслу.'} Не советуй заново доделывать и не возвращайся к одной шутке о недоделках без повода.`
+                 : '',
+          +    behavior?.shortInterestReaction
+          +      ? '- КОРОТКИЙ ОТКЛИК БЕЗ ЗАПРОСА: пользователь выразил интерес, но не попросил продолжать объяснение. Выбери один короткий такт: личная реакция или одна новая мысль, примерно до 105 символов. Не добавляй второй абзац, итог или вопрос из вежливости. Не повторяй «интересно» за ним.'
+          +      : '',
+               behavior?.topicProgress?.acknowledgementOnly
+                 ? `- КОРОТКОЕ ПОДТВЕРЖДЕНИЕ: последнее сообщение Рин было «${clean(behavior.topicProgress.previousAssistant, 200)}». Не повторяй описанное там действие, обещание или реплику только потому, что пользователь ответил «хорошо/ага». Если ответ не добавляет смысла, не нужно разыгрывать тот же шаг снова.`
+                 : '',
+          diff --git a/lib/cognition/turn-stabilizer.js b/lib/cognition/turn-stabilizer.js
+          index 78215a9..3b009d9 100644
+          --- a/lib/cognition/turn-stabilizer.js
+          +++ b/lib/cognition/turn-stabilizer.js
+          @@ -228,9 +228,31 @@ export function stabilizeTurn({
+               }
+             }
+           
+          +  let shortInterestApplied = false;
+          +  if (behaviorState?.shortInterestReaction && original.question.mode !== 'required') {
+          +    const first = nextRealizationSegments[0]?.text || '';
+          +    const total = nextRealizationSegments.reduce((sum, segment) => sum + segment.text.length, 0);
+          +    if (total > 105) {
+          +      // Only remove an optional continuation after a complete, usable sentence.
+          +      // Never truncate the first thought or invent a stock reply.
+          +      const candidate = new Intl.Segmenter('ru', { granularity: 'sentence' })
+          +        .segment(first)[Symbol.iterator]().next().value?.segment.trim();
+          +      if (candidate && candidate.length <= 105 && !candidate.includes('?')) {
+          +        const firstTextPlan = nextPlanSegments.findIndex(segment => segment.type === 'text');
+          +        for (let i = nextPlanSegments.length - 1; i > firstTextPlan; i--) {
+          +          if (nextPlanSegments[i].type === 'text') nextPlanSegments.splice(i, 1);
+          +        }
+          +        nextRealizationSegments[0].text = candidate;
+          +        nextRealizationSegments.length = 1;
+          +        shortInterestApplied = true;
+          +        warnings.push('short_interest_reaction_preserved');
+          +      }
+          +    }
+          +  }
+          +
+             let decisionInput = {
+               ...original,
+          -    question: behaviorState?.question?.strongNoQuestion
+          +    question: behaviorState?.question?.strongNoQuestion || shortInterestApplied
+                 ? { mode: 'none', reason: null }
+                 : original.question,
+               replyLink: {
+          @@ -241,7 +263,11 @@ export function stabilizeTurn({
+                   ? original.replyLink.reason
+                   : null
+               },
+          -    delivery: { responseDepth: original.delivery.responseDepth, messageShape: original.delivery.messageShape, segments: nextPlanSegments },
+          +    delivery: {
+          +      responseDepth: shortInterestApplied ? 'short' : original.delivery.responseDepth,
+          +      messageShape: shortInterestApplied ? 'single' : original.delivery.messageShape,
+          +      segments: nextPlanSegments
+          +    },
+               intentTransition: stabilizePersistentIntent({
+                 transition: original.intentTransition,
+                 decision: original,
+          RIN_SOURCE_PATCH
+
+          target_test() {
+            node --test --test-reporter=tap --test-name-pattern='backchannel reaction' tests/rin-mind-v2-api.test.js
+          }
+
+          if git apply --reverse --check "$temp/test.patch" "$temp/source.patch" 2>/dev/null; then
+            echo 'Patch is already present.'
+            target_test
+            npm run check
+            exit 0
+          fi
+
+          git apply --check "$temp/test.patch"
+          git apply "$temp/test.patch"
+          if target_test > "$temp/red.log" 2>&1; then
+            cat "$temp/red.log"
+            echo 'Expected regression did not reproduce.' >&2
+            exit 1
+          fi
+          cat "$temp/red.log"
+          grep -F 'not ok' "$temp/red.log"
+          grep -F 'Потом я ещё долго сравнивала варианты' "$temp/red.log"
+
+          git apply --check "$temp/source.patch"
+          git apply "$temp/source.patch"
+          target_test
+          npm run check
+          git add -- api/chat.js lib/cognition/turn-stabilizer.js lib/cognition/rin-mind.js tests/rin-mind-v2-api.test.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Keep brief reactions brief in ordinary Rin'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
