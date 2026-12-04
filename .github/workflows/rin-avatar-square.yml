@@ -1,0 +1,89 @@
+name: Rin - Square avatar gallery
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-avatar-square.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-avatar-gallery-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify and apply six square crops
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle=.github/workflows/rin-square-assets.zip
+          if [[ ! -f "$bundle" ]]; then
+            echo 'No staging bundle remains; no changes.'
+            exit 0
+          fi
+          printf '%s  %s\n' '280276d9ced04ad63922c48ccaf6942589e838d485e6760a60db8a20d4fb23ad' "$bundle" | sha256sum --check
+          python3 - "$bundle" <<'PY'
+          from pathlib import Path
+          import hashlib, struct, sys, zipfile
+          
+          folder = Path("public/avatars")
+          old = {
+              "rin-01-cafe.jpg": "081455132110",
+              "rin-02-walk.jpg": "e70198c792e1",
+              "rin-03-home-selfie.jpg": "60116f58ae0d",
+              "rin-04-morning-tea.jpg": "8b10a7219467",
+              "rin-05-sleepy-selfie.jpg": "6764f0276c4a",
+              "rin-original.jpg": "0c672c6e3a08",
+          }
+          assert {p.name for p in folder.iterdir() if p.suffix.lower() in {".jpg",".jpeg",".png",".webp"}} == set(old)
+          def jpeg_size(data):
+              assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
+              at = 2
+              while at + 2 < len(data):
+                  assert data[at] == 255
+                  marker = data[at+1]
+                  at += 2
+                  if marker in (0xC0, 0xC1, 0xC2):
+                      return struct.unpack_from(">HH", data, at + 3)
+                  at += struct.unpack_from(">H", data, at)[0]
+              raise ValueError("Missing JPEG size")
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              assert sorted(archive.namelist()) == sorted(old)
+              files = {name: archive.read(name) for name in old}
+              for name, data in files.items():
+                  assert hashlib.sha256((folder / name).read_bytes()).hexdigest().startswith(old[name]), name
+                  assert jpeg_size(data) == (760, 760), name
+              for name, data in files.items():
+                  (folder / name).write_bytes(data)
+          PY
+          node scripts/build-avatar-manifest.mjs
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFile } from 'node:fs/promises';
+          const { avatars } = JSON.parse(await readFile('public/avatars.json', 'utf8'));
+          assert.deepEqual(avatars.map(({id}) => id), ['rin-01-cafe.jpg', 'rin-02-walk.jpg', 'rin-03-home-selfie.jpg', 'rin-04-morning-tea.jpg', 'rin-05-sleepy-selfie.jpg', 'rin-original.jpg']);
+          assert.equal(avatars[5].title, 'Рин оригинал');
+          console.log('Verified six square 760×760 avatars and unchanged gallery order.');
+          JS
+          npm run check
+          git rm -- "$bundle"
+          git add -- public/avatars/rin-{01-cafe,02-walk,03-home-selfie,04-morning-tea,05-sleepy-selfie,original}.jpg
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Center Rin portraits in square avatar crops'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
