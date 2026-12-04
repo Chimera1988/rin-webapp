@@ -357,3 +357,46 @@ test('ordinary mode keeps a short backchannel reaction but leaves substantive fo
     }
   } finally { globalThis.fetch = priorFetch; }
 });
+
+test('ordinary replies keep a complete sentence when their optional tail exceeds the delivery budget', async () => {
+  const priorFetch = globalThis.fetch;
+  const first = 'Две главы осилю.';
+  const expanded = first + ' Но если встречу красивую строчку, возьму блокнот и притворюсь, что это не профессиональная привычка, а всего лишь желание запомнить хорошую мысль.';
+  const output = mindTurn(expanded);
+  output.delivery.segments[0].maxChars = 100;
+  globalThis.fetch = async () => openAiResponse(output);
+  try {
+    const res = createRes();
+    await chat.default(userRequest({requestId:'finish-natural-line',text:'Думаешь, выдержишь без блокнота? 😄'}),res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.reply, first);
+  } finally { globalThis.fetch = priorFetch; }
+});
+
+test('ordinary laugh reaction drops only a repeated punchline, not a new thought or an explicit follow-up', async () => {
+  const priorFetch = globalThis.fetch;
+  const previous = 'Пусть будильник сам напишет заявление на отпуск. Давно заработал.';
+  const repeated = 'Смеёшься, а заявление на отпуск будильнику всё равно придётся писать самому.';
+  const fresh = 'Пока он в отпуске, обязанности возьмёт на себя соседский петух.';
+  try {
+    for (const [i,text,model,expected] of [
+      [0,'😁',repeated,''],
+      [1,'😁',fresh,fresh],
+      [2,'😁 А что он напишет?',repeated,repeated]
+    ]) {
+      globalThis.fetch = async () => openAiResponse(mindTurn(model));
+      const requestId = 'laugh-natural-' + i;
+      const res = createRes();
+      await chat.default(userRequest({requestId, history:[
+        {role:'assistant',kind:'text',status:'complete',id:'previous-joke',content:previous},
+        {role:'user',kind:'text',status:'sent',requestId,id:requestId,content:text}
+      ]}),res);
+      assert.equal(res.statusCode,200);
+      assert.equal(res.body.reply,expected);
+      if (!expected) {
+        assert.equal(res.body.deliveryPlan.mode,'silence');
+        assert.equal(res.body.deliveryPlan.segments.length,0);
+      }
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});

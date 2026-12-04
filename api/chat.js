@@ -547,6 +547,10 @@ export default async function handler(req, res) {
       && group.length === 1 && Boolean(previousRinText) && !previousRinText.includes('?')
       && /^(?:(?:о|ну)[,!\s]+)?(?:(?:вот\s+это|это)\s+)?(?:интересно|любопытно)[\s.!…)]*$/iu.test(userTurn.trim());
 
+    behaviorState.finishSentenceOnFit = !useResponses && !trigger && !gameSession;
+    behaviorState.laughReactionPrevious = behaviorState.finishSentenceOnFit && group.length === 1
+      && previousRinText && !previousRinText.includes('?')
+      && /^(?:[😁😂😄🤣][\uFE0F\s]*){1,3}$/u.test(userTurn.trim()) ? previousRinText : '';
     const kernelState = buildKernelState({
       requestId,
       userText: userTurn,
