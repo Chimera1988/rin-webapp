@@ -400,3 +400,51 @@ test('ordinary laugh reaction drops only a repeated punchline, not a new thought
     }
   } finally { globalThis.fetch = priorFetch; }
 });
+
+test('ordinary remembers broad check-ins without repeating them or suppressing fresh questions', async () => {
+  const priorFetch = globalThis.fetch;
+  const now = Date.now();
+  const row = (role, content, i, start = now - 180_000) => ({
+    role, content, kind: 'text', status: 'complete',
+    id: 'answered-state-' + i, requestId: 'earlier-state-' + i, ts: start + i * 19_000
+  });
+  const conversation = [
+    row('user', 'Привет) Как дела?)', 0),
+    row('assistant', 'Привет) Нормально: день рабочий. А ты как? Как началась неделя?', 1),
+    row('user', 'У меня спокойно и неспешно) И в остальном все хорошо)', 2),
+    row('assistant', 'Хорошо звучит. У меня тоже день пока идёт ровно.', 3)
+  ];
+  const ownMood = 'Спокойное, пожалуй. Рабочая переписка немного шумит на заднем плане, но внутри я не дёргаюсь.';
+  const repeated = 'Ты говорил, что у тебя всё хорошо; это спокойствие всё ещё держится?';
+  const work = 'Как ты себя чувствуешь после разговора с начальником?';
+  const fresh = 'Какой фильм ты выбрал?';
+  const cases = [
+    [conversation, [ownMood + ' ' + repeated], ownMood],
+    [conversation, [ownMood, 'А как ты себя сейчас чувствуешь?'], ownMood],
+    [conversation, [ownMood + ' У тебя всё по-прежнему?'], ownMood],
+    [conversation, [ownMood + ' А у тебя как настроение?'], ownMood],
+    [conversation, [ownMood + ' ' + work], ownMood + ' ' + work],
+    [conversation, [ownMood + ' ' + fresh], ownMood + ' ' + fresh],
+    [conversation, [ownMood + ' А как прошло совещание?'], ownMood + ' А как прошло совещание?'],
+    [[...conversation, row('user', 'Только что позвонили с работы, всё изменилось.', 4)], [ownMood + ' А ты как сейчас?'], ownMood + ' А ты как сейчас?'],
+    [conversation.map(item => ({ ...item, ts: item.ts - 120 * 60_000 })), [ownMood + ' А ты как сейчас?'], ownMood + ' А ты как сейчас?'],
+    [[], [ownMood + ' А ты как сейчас?'], ownMood + ' А ты как сейчас?']
+  ];
+  try {
+    for (const [i, [history, texts, expected]] of cases.entries()) {
+      globalThis.fetch = async () => openAiResponse(mindTurn('', {
+        question: { mode: 'natural', reason: 'reciprocal_interest:user_state' },
+        delivery: { responseDepth: 'normal', messageShape: texts.length > 1 ? 'split' : 'single',
+          segments: texts.map(text => ({ type: 'text', purpose: 'reply', maxChars: 320, text })) }
+      }));
+      const requestId = 'state-regression-' + i;
+      const res = createRes();
+      await chat.default(userRequest({ requestId, history: [...history, {
+        ...row('user', 'Как настроение?', 8), ts: now, status: 'sent', id: requestId, requestId
+      }] }), res);
+      assert.equal(res.statusCode, 200);
+      assert.equal(res.body.reply, expected, 'case ' + i);
+      assert.deepEqual(res.body.deliveryPlan.segments.map(item => item.text), [expected]);
+    }
+  } finally { globalThis.fetch = priorFetch; }
+});

@@ -564,7 +564,7 @@ export default async function handler(req, res) {
       conversationState,
       stickerState
     });
-    const answeredDayCheckIn = !trigger && !gameSession && recentAnsweredDayCheckIn(fullHistory);
+    const answeredDayCheckIn = !trigger && !gameSession && recentAnsweredDayCheckIn(fullHistory, Date.now(), !useResponses);
     if (answeredDayCheckIn && kernelState.reciprocity.reciprocalQuestionExpected) {
       kernelState.reciprocity = { ...kernelState.reciprocity,
         reciprocalQuestionExpected: false, reciprocalQuestionReason: null, questionAnchor: null };
@@ -629,7 +629,7 @@ export default async function handler(req, res) {
     });
     const expressionNovelty = inspectExpressionNovelty(fullHistory);
     const staleJokeMotifs = trigger ? [] : repeatedMotifCandidates(fullHistory, userTurn);
-    const mindState = { ...kernelState, gameSession, answeredDayCheckIn, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
+    const mindState = { ...kernelState, gameSession, answeredDayCheckIn, ordinaryConversation: !useResponses, staleJokeMotifs, behaviorState, driveState, sharedSymbolState, realityBoundary, stickerCandidates, calendarGrounding, expressionNovelty, proactiveHandoff: brain.proactiveHandoff };
     const prompt = buildRinMindPrompt({
       profile,
       state: mindState,
@@ -870,7 +870,7 @@ export default async function handler(req, res) {
     // one ungrounded factual assertion from being promoted to shared memory.
     mindTurn.realization.segments = guardUnsupportedSharedCompletion(mindTurn.realization.segments, kernelState.innerLife?.eventEvidence);
     if (answeredDayCheckIn) mindTurn = guardAnsweredDayCheckIn(mindTurn,
-      () => makeFallbackMindTurn({ userText: userTurn, behaviorState }));
+      () => makeFallbackMindTurn({ userText: userTurn, behaviorState }), !useResponses);
     const deliveryPlan = await buildDeliveryPlan({
       requestId,
       decision: mindTurn.decision,
