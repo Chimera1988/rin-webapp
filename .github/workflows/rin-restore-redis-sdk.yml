@@ -1,0 +1,180 @@
+name: Rin - Restore Redis client for login
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-restore-redis-sdk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-restore-redis-sdk-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Reproduce, install, verify, and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.patch" <<'RIN_TEST_PATCH'
+          diff --git a/tests/rin-login-sdk.test.js b/tests/rin-login-sdk.test.js
+          new file mode 100644
+          --- /dev/null
+          +++ b/tests/rin-login-sdk.test.js
+          @@ -0,0 +1,70 @@
+          +import { test } from 'node:test';
+          +import assert from 'node:assert/strict';
+          +import login from '../api/login.js';
+          +
+          +function response() {
+          +  return {
+          +    headers: {},
+          +    setHeader(name, value) { this.headers[name] = value; },
+          +    status(code) { this.statusCode = code; return this; },
+          +    json(body) { this.body = body; return this; }
+          +  };
+          +}
+          +
+          +test('PIN login uses the installed Redis SDK for the rate limit and session', async () => {
+          +  const values = {
+          +    ACCESS_PIN: 'test-fixture-not-a-production-pin',
+          +    RIN_SESSION_SECRET: Buffer.alloc(32, 1).toString('base64url'),
+          +    RIN_PUSH_DATA_KEY: Buffer.alloc(32, 1).toString('base64url'),
+          +    RIN_PUSH_KV_REST_API_URL: 'https://fixture.upstash.invalid',
+          +    RIN_PUSH_KV_REST_API_TOKEN: 'test-fixture-token'
+          +  };
+          +  const old = Object.fromEntries(Object.keys(values).map(key => [key, process.env[key]]));
+          +  Object.assign(process.env, values);
+          +  const oldFetch = globalThis.fetch;
+          +  const records = new Map(), commands = [];
+          +  let blocked = false;
+          +  globalThis.fetch = async (target, options) => {
+          +    const url = new URL(target);
+          +    assert.equal(url.origin, values.RIN_PUSH_KV_REST_API_URL);
+          +    const input = JSON.parse(options.body);
+          +    function run([cmd, key, value]) {
+          +      commands.push(cmd.toLowerCase());
+          +      switch (cmd.toLowerCase()) {
+          +        case 'eval': return { result: blocked ? [1, 60] : [0, 0] };
+          +        case 'set': records.set(key, value); return { result: 'OK' };
+          +        case 'get': return { result: records.get(key) ?? null };
+          +        default: throw new Error('Unexpected Redis command: ' + cmd);
+          +      }
+          +    }
+          +    const result = Array.isArray(input[0]) ? input.map(run) : run(input);
+          +    return Response.json(result);
+          +  };
+          +  try {
+          +    const success = response();
+          +    await login({ method: 'POST', headers: {}, body: { pin: values.ACCESS_PIN } }, success);
+          +    assert.equal(success.statusCode, 200);
+          +    assert.equal(success.body.ok, true);
+          +    assert.match(success.headers['Set-Cookie'], /HttpOnly; Secure; SameSite=Strict/);
+          +    const session = response();
+          +    await login({method: 'GET', headers:{cookie: success.headers['Set-Cookie'].split(';')[0]}}, session);
+          +    assert.equal(session.statusCode, 200);
+          +    assert.equal(session.body.csrf, success.body.csrf);
+          +
+          +    const bad = response();
+          +    await login({ method:'POST', headers:{}, body:{pin:'incorrect-fixture-pin'} }, bad);
+          +    assert.equal(bad.statusCode, 401);
+          +    blocked = true;
+          +    const limited = response();
+          +    await login({ method:'POST', headers:{}, body:{pin:values.ACCESS_PIN} }, limited);
+          +    assert.equal(limited.statusCode, 429);
+          +    assert.equal(limited.headers['Retry-After'], '60');
+          +    assert.equal(records.size, 1);
+          +    assert.deepEqual(commands, ['eval', 'set', 'get', 'eval', 'eval', 'eval']);
+          +  } finally {
+          +    globalThis.fetch = oldFetch;
+          +    for (const [k,v] of Object.entries(old)) {
+          +      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+          +    }
+          +  }
+          +});
+          RIN_TEST_PATCH
+          cat > "$temp/deps.patch" <<'RIN_DEPS_PATCH'
+          diff --git a/package.json b/package.json
+          --- a/package.json
+          +++ b/package.json
+          @@ -1 +1 @@
+          -{"name":"rin-webapp-v2.6.26-game-consistency","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.js tests/*.test.mjs","check":"npm test && node --check installer/install.mjs && node --check lib/memory-foundation/autobiography.js && node --check lib/memory-foundation/backfill.js && node --check lib/memory-foundation/snapshots.js && node --check public/js/cloud_memory_sync.js"}}
+          +{"name":"rin-webapp-v2.6.26-game-consistency","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.js tests/*.test.mjs","check":"npm test && node --check installer/install.mjs && node --check lib/memory-foundation/autobiography.js && node --check lib/memory-foundation/backfill.js && node --check lib/memory-foundation/snapshots.js && node --check public/js/cloud_memory_sync.js"},"dependencies":{"@upstash/redis":"1.41.1"}}
+          \ No newline at end of file
+          diff --git a/package-lock.json b/package-lock.json
+          new file mode 100644
+          --- /dev/null
+          +++ b/package-lock.json
+          @@ -0,0 +1,28 @@
+          +{
+          +  "name": "rin-webapp-v2.6.26-game-consistency",
+          +  "lockfileVersion": 3,
+          +  "requires": true,
+          +  "packages": {
+          +    "": {
+          +      "name": "rin-webapp-v2.6.26-game-consistency",
+          +      "dependencies": {
+          +        "@upstash/redis": "1.41.1"
+          +      }
+          +    },
+          +    "node_modules/@upstash/redis": {
+          +      "version": "1.41.1",
+          +      "resolved": "https://registry.npmjs.org/@upstash/redis/-/redis-1.41.1.tgz",
+          +      "integrity": "sha512-HT5ixMRbylOM058GETYbh1DKV0Q5qL5bRf7YpOzpp3VR2YZNoYqsWznPvFWNFQEBTPcGANWoCDvA1+M2f6ub4w==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "uncrypto": "^0.1.3"
+          +      }
+          +    },
+          +    "node_modules/uncrypto": {
+          +      "version": "0.1.3",
+          +      "resolved": "https://registry.npmjs.org/uncrypto/-/uncrypto-0.1.3.tgz",
+          +      "integrity": "sha512-Ql87qFHB3s/De2ClA9e0gsnS6zXG27SkTiSJwjCc9MebbfapQfuPzumMIUMi38ezPZVNFcHI9sUIepeQfw8J8Q==",
+          +      "license": "MIT"
+          +    }
+          +  }
+          +}
+          RIN_DEPS_PATCH
+          target_test() {
+            node --test --test-reporter=tap tests/rin-login-sdk.test.js
+          }
+          if git apply --reverse --check "$temp/test.patch" "$temp/deps.patch" 2>/dev/null; then
+            npm ci --ignore-scripts
+            target_test
+            exit 0
+          fi
+          git apply --check "$temp/test.patch" "$temp/deps.patch"
+          git apply "$temp/test.patch"
+          if target_test > "$temp/red.log" 2>&1; then
+            echo 'Missing SDK regression did not reproduce.' >&2
+            exit 1
+          fi
+          cat "$temp/red.log"
+          grep -F 'not ok 1 - PIN login uses the installed Redis SDK' "$temp/red.log"
+          grep -F '503 !== 200' "$temp/red.log"
+          git apply "$temp/deps.patch"
+          npm ci --ignore-scripts
+          target_test
+          npm run check
+          git add -- package.json package-lock.json tests/rin-login-sdk.test.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Restore production Redis dependency for Rin login'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
