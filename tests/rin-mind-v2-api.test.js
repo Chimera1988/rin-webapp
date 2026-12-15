@@ -448,3 +448,40 @@ test('ordinary remembers broad check-ins without repeating them or suppressing f
     }
   } finally { globalThis.fetch = priorFetch; }
 });
+
+test('Kitsune takes the first handoff instead of sending the work back', async () => {
+  const previous = globalThis.fetch;
+  let calls = 0;
+  let generated = 'Тогда моё желание такое: давай на минуту поменяемся ролями. Ты расскажешь мне одну вещь, которую обычно оставляешь при себе. Вот тебе и сюрприз: сегодня хитрить буду не я.';
+  let latestPrompt = '';
+  globalThis.fetch = async (_url, options) => {
+    calls++;
+    latestPrompt = JSON.parse(options.body).messages.at(-1).content;
+    return openAiResponse(mindTurn(generated));
+  };
+  try {
+    const run = async (text, requestId) => {
+      const res = createRes();
+      await chat.default(userRequest({
+        requestId, text,
+        memory: { relationship: { closeness: 78, trust: 82, playfulness: 73, attraction: 62 } }
+      }), res);
+      assert.equal(res.statusCode, 200);
+      return res.body;
+    };
+    const first = await run('На этот раз выбирай сама, Китсуне. Твой ход, удиви меня 😉', 'kitsune-first');
+    assert.match(latestPrompt, /СЛЕДУЮЩИЙ ХОД КИТСУНЕ/u);
+    assert.doesNotMatch(first.reply, /Ты расскажешь/u, 'Kitsune handed the first move back');
+    assert.match(first.reply, /ставк[аи]|засчитываю|переименовала/iu);
+    assert.equal(first.turnDecision.question.mode, 'none');
+    assert.equal(calls, 1, 'no extra model request');
+
+    generated = 'Моя ставка: ты нарочно говоришь так уверенно, чтобы я не заметила, что уже улыбаешься.';
+    const playful = await run('Китсуне, твой ход 😉', 'kitsune-preserve');
+    assert.equal(playful.reply, generated, 'keep a concrete original move');
+
+    generated = 'Тогда выбирай сам, чем меня удивить.';
+    const ordinary = await run('Расскажи о своих планах', 'kitsune-unrelated');
+    assert.equal(ordinary.reply, generated, 'do not alter unrelated replies');
+  } finally { globalThis.fetch = previous; }
+});

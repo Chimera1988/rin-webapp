@@ -26,6 +26,7 @@ import { inspectIntentLifecycle } from '../lib/cognition/intent-policy.js';
 import {
   buildDeterministicConversationFallback,
   buildRinMindPrompt,
+  guardKitsuneHandoff,
   parseRinMind
 } from '../lib/cognition/rin-mind.js';
 import {
@@ -845,6 +846,10 @@ export default async function handler(req, res) {
         currentUserText: kernelState?.userText || ''
       });
     }
+
+    if (conversationState !== 'ending') mindTurn = guardKitsuneHandoff(mindTurn, {
+      state: mindState, trigger, dialogueInMessages: useResponses, history: fullHistory
+    });
 
     // The language model owns Rin's choices; local game constraints own explicit
     // counters/turn-taking. Keep these guards after any semantic rewrite, before
