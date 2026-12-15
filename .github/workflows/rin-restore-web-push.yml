@@ -1,0 +1,371 @@
+name: Rin - Restore Web Push and verify imports
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/rin-restore-web-push.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rin-restore-web-push-main
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    if: github.repository == 'Chimera1988/rin-webapp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Reproduce, install, verify, and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          cat > "$temp/test.patch" <<'RIN_TEST_PATCH'
+          diff --git a/tests/rin-production-sdks.test.js b/tests/rin-production-sdks.test.js
+          new file mode 100644
+          --- /dev/null
+          +++ b/tests/rin-production-sdks.test.js
+          @@ -0,0 +1,42 @@
+          +import { test } from 'node:test';
+          +import assert from 'node:assert/strict';
+          +import { isBuiltin } from 'node:module';
+          +import { readFileSync, readdirSync } from 'node:fs';
+          +import { sendRinPush } from '../lib/push/send.js';
+          +
+          +test('production server imports are declared and load from a clean install', async () => {
+          +  const root = new URL('../', import.meta.url);
+          +  const { dependencies } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
+          +  const specs = new Map();
+          +  for (const dir of ['api', 'lib']) {
+          +    const folder = new URL(dir + '/', root);
+          +    for (const file of readdirSync(folder, { recursive: true }).filter(f => /\.(?:mjs|cjs|js)$/.test(f))) {
+          +      const source = readFileSync(new URL(file, folder), 'utf8');
+          +      for (const [, spec] of source.matchAll(/\b(?:from\s+|import\s*(?:\(\s*)?|require\s*\(\s*)['"]([^'"]+)['"]/g)) {
+          +        if (spec.startsWith('.') || isBuiltin(spec)) continue;
+          +        specs.set(spec, dir + '/' + file);
+          +      }
+          +    }
+          +  }
+          +  assert.ok(specs.has('web-push'), 'the scheduled notification transport must be checked');
+          +  for (const [spec, relativeFile] of specs) {
+          +    const parts = spec.split('/');
+          +    const name = parts[0].startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+          +    assert.ok(Object.hasOwn(dependencies, name), relativeFile + ' requires undeclared ' + name);
+          +    await import(spec);
+          +  }
+          +});
+          +
+          +test('the real push sender loads its SDK without contacting any recipient', async () => {
+          +  // With no credentials, this must reject at local validation, not attempt delivery.
+          +  const keys = ['RIN_PUSH_VAPID_PUBLIC', 'RIN_PUSH_VAPID_PRIVATE', 'RIN_PUSH_VAPID_SUBJECT'];
+          +  const before = keys.map(key => process.env[key]);
+          +  try {
+          +    for (const key of keys) delete process.env[key];
+          +    await assert.rejects(sendRinPush({}, {id:'local-test'}), {message:'PUSH_VAPID_NOT_CONFIGURED'});
+          +  } finally {
+          +    for (const [i,key] of keys.entries()) {
+          +      if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i];
+          +    }
+          +  }
+          +});
+          RIN_TEST_PATCH
+          cat > "$temp/deps.patch" <<'RIN_DEPS_PATCH'
+          diff --git a/package.json b/package.json
+          --- a/package.json
+          +++ b/package.json
+          @@ -1 +1 @@
+          -{"name":"rin-webapp-v2.6.26-game-consistency","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.js tests/*.test.mjs","check":"npm test && node --check installer/install.mjs && node --check lib/memory-foundation/autobiography.js && node --check lib/memory-foundation/backfill.js && node --check lib/memory-foundation/snapshots.js && node --check public/js/cloud_memory_sync.js"},"dependencies":{"@neondatabase/serverless":"1.2.2","@upstash/redis":"1.41.1","@vercel/blob":"2.9.0"}}
+          \ No newline at end of file
+          +{"name":"rin-webapp-v2.6.26-game-consistency","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.js tests/*.test.mjs","check":"npm test && node --check installer/install.mjs && node --check lib/memory-foundation/autobiography.js && node --check lib/memory-foundation/backfill.js && node --check lib/memory-foundation/snapshots.js && node --check public/js/cloud_memory_sync.js"},"dependencies":{"@neondatabase/serverless":"1.2.2","@upstash/redis":"1.41.1","@vercel/blob":"2.9.0","web-push":"3.6.7"}}
+          \ No newline at end of file
+          diff --git a/package-lock.json b/package-lock.json
+          --- a/package-lock.json
+          +++ b/package-lock.json
+          @@ -8,7 +8,8 @@
+                 "dependencies": {
+                   "@neondatabase/serverless": "1.2.2",
+                   "@upstash/redis": "1.41.1",
+          -        "@vercel/blob": "2.9.0"
+          +        "@vercel/blob": "2.9.0",
+          +        "web-push": "3.6.7"
+                 }
+               },
+               "node_modules/@neondatabase/serverless": {
+          @@ -82,6 +83,27 @@
+                   "node": ">= 20"
+                 }
+               },
+          +    "node_modules/agent-base": {
+          +      "version": "7.1.4",
+          +      "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-7.1.4.tgz",
+          +      "integrity": "sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ==",
+          +      "license": "MIT",
+          +      "engines": {
+          +        "node": ">= 14"
+          +      }
+          +    },
+          +    "node_modules/asn1.js": {
+          +      "version": "5.4.1",
+          +      "resolved": "https://registry.npmjs.org/asn1.js/-/asn1.js-5.4.1.tgz",
+          +      "integrity": "sha512-+I//4cYPccV8LdmBLiX8CYvf9Sp3vQsrqu2QNXRcrbiWvcx/UdlFiqUJJzxRQxgsZmvhXhn4cSKeSmoFjVdupA==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "bn.js": "^4.0.0",
+          +        "inherits": "^2.0.1",
+          +        "minimalistic-assert": "^1.0.0",
+          +        "safer-buffer": "^2.1.0"
+          +      }
+          +    },
+               "node_modules/async-retry": {
+                 "version": "1.3.3",
+                 "resolved": "https://registry.npmjs.org/async-retry/-/async-retry-1.3.3.tgz",
+          @@ -91,6 +113,18 @@
+                   "retry": "0.13.1"
+                 }
+               },
+          +    "node_modules/bn.js": {
+          +      "version": "4.12.5",
+          +      "resolved": "https://registry.npmjs.org/bn.js/-/bn.js-4.12.5.tgz",
+          +      "integrity": "sha512-3aRg6/JxfffFD+OlOjOFR3Vo79l39ooBTFucxx+MT3dhCtzn3EmiUPQo+6/OZuI2jbXi3YKgmiTFBgChQMwIRQ==",
+          +      "license": "MIT"
+          +    },
+          +    "node_modules/buffer-equal-constant-time": {
+          +      "version": "1.0.1",
+          +      "resolved": "https://registry.npmjs.org/buffer-equal-constant-time/-/buffer-equal-constant-time-1.0.1.tgz",
+          +      "integrity": "sha512-zRpUiDwd/xk6ADqPMATG8vc9VPrkck7T07OIx0gnjmJAnHnTVXNQG3vfvWNuiZIkwu9KrKdA1iJKfsfTVxE6NA==",
+          +      "license": "BSD-3-Clause"
+          +    },
+               "node_modules/cross-spawn": {
+                 "version": "7.1.2",
+                 "resolved": "https://registry.npmjs.org/cross-spawn/-/cross-spawn-7.1.2.tgz",
+          @@ -103,6 +137,32 @@
+                 },
+                 "engines": {
+                   "node": ">= 8"
+          +      }
+          +    },
+          +    "node_modules/debug": {
+          +      "version": "4.4.3",
+          +      "resolved": "https://registry.npmjs.org/debug/-/debug-4.4.3.tgz",
+          +      "integrity": "sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "ms": "^2.1.3"
+          +      },
+          +      "engines": {
+          +        "node": ">=6.0"
+          +      },
+          +      "peerDependenciesMeta": {
+          +        "supports-color": {
+          +          "optional": true
+          +        }
+          +      }
+          +    },
+          +    "node_modules/ecdsa-sig-formatter": {
+          +      "version": "1.0.11",
+          +      "resolved": "https://registry.npmjs.org/ecdsa-sig-formatter/-/ecdsa-sig-formatter-1.0.11.tgz",
+          +      "integrity": "sha512-nagl3RYrbNv6kQkeJIpt6NJZy8twLB/2vtz6yN9Z4vRKHN4/QZJIEbqohALSgwKdnksuY3k5Addp5lg8sVoVcQ==",
+          +      "license": "Apache-2.0",
+          +      "dependencies": {
+          +        "safe-buffer": "^5.0.1"
+                 }
+               },
+               "node_modules/execa": {
+          @@ -140,6 +200,28 @@
+                   "url": "https://github.com/sponsors/sindresorhus"
+                 }
+               },
+          +    "node_modules/http_ece": {
+          +      "version": "1.2.0",
+          +      "resolved": "https://registry.npmjs.org/http_ece/-/http_ece-1.2.0.tgz",
+          +      "integrity": "sha512-JrF8SSLVmcvc5NducxgyOrKXe3EsyHMgBFgSaIUGmArKe+rwr0uphRkRXvwiom3I+fpIfoItveHrfudL8/rxuA==",
+          +      "license": "MIT",
+          +      "engines": {
+          +        "node": ">=16"
+          +      }
+          +    },
+          +    "node_modules/https-proxy-agent": {
+          +      "version": "7.0.6",
+          +      "resolved": "https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-7.0.6.tgz",
+          +      "integrity": "sha512-vK9P5/iUfdl95AI+JVyUuIcVtd4ofvtrOr3HNtM2yxC9bnMbEdp3x01OhQNnjb8IJYi38VlTE3mBXwcfvywuSw==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "agent-base": "^7.1.2",
+          +        "debug": "4"
+          +      },
+          +      "engines": {
+          +        "node": ">= 14"
+          +      }
+          +    },
+               "node_modules/human-signals": {
+                 "version": "2.1.0",
+                 "resolved": "https://registry.npmjs.org/human-signals/-/human-signals-2.1.0.tgz",
+          @@ -148,6 +230,12 @@
+                 "engines": {
+                   "node": ">=10.17.0"
+                 }
+          +    },
+          +    "node_modules/inherits": {
+          +      "version": "2.0.4",
+          +      "resolved": "https://registry.npmjs.org/inherits/-/inherits-2.0.4.tgz",
+          +      "integrity": "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==",
+          +      "license": "ISC"
+               },
+               "node_modules/is-buffer": {
+                 "version": "2.0.5",
+          @@ -205,6 +293,27 @@
+                   "url": "https://github.com/sponsors/panva"
+                 }
+               },
+          +    "node_modules/jwa": {
+          +      "version": "2.0.1",
+          +      "resolved": "https://registry.npmjs.org/jwa/-/jwa-2.0.1.tgz",
+          +      "integrity": "sha512-hRF04fqJIP8Abbkq5NKGN0Bbr3JxlQ+qhZufXVr0DvujKy93ZCbXZMHDL4EOtodSbCWxOqR8MS1tXA5hwqCXDg==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "buffer-equal-constant-time": "^1.0.1",
+          +        "ecdsa-sig-formatter": "1.0.11",
+          +        "safe-buffer": "^5.0.1"
+          +      }
+          +    },
+          +    "node_modules/jws": {
+          +      "version": "4.0.1",
+          +      "resolved": "https://registry.npmjs.org/jws/-/jws-4.0.1.tgz",
+          +      "integrity": "sha512-EKI/M/yqPncGUUh44xz0PxSidXFr/+r0pA70+gIYhjv+et7yxM+s29Y+VGDkovRofQem0fs7Uvf4+YmAdyRduA==",
+          +      "license": "MIT",
+          +      "dependencies": {
+          +        "jwa": "^2.0.1",
+          +        "safe-buffer": "^5.0.1"
+          +      }
+          +    },
+               "node_modules/merge-stream": {
+                 "version": "2.0.0",
+                 "resolved": "https://registry.npmjs.org/merge-stream/-/merge-stream-2.0.0.tgz",
+          @@ -220,6 +329,27 @@
+                   "node": ">=6"
+                 }
+               },
+          +    "node_modules/minimalistic-assert": {
+          +      "version": "1.0.1",
+          +      "resolved": "https://registry.npmjs.org/minimalistic-assert/-/minimalistic-assert-1.0.1.tgz",
+          +      "integrity": "sha512-UtJcAD4yEaGtjPezWuO9wC4nwUnVH/8/Im3yEHQP4b67cXlD/Qr9hdITCU1xDbSEXg2XKNaP8jsReV7vQd00/A==",
+          +      "license": "ISC"
+          +    },
+          +    "node_modules/minimist": {
+          +      "version": "1.2.8",
+          +      "resolved": "https://registry.npmjs.org/minimist/-/minimist-1.2.8.tgz",
+          +      "integrity": "sha512-2yyAR8qBkN3YuheJanUpWC5U3bb5osDywNB8RzDVlDwDHbocAJveqqj1u8+SVD7jkWT4yvsHCpWqqWqAxb0zCA==",
+          +      "license": "MIT",
+          +      "funding": {
+          +        "url": "https://github.com/sponsors/ljharb"
+          +      }
+          +    },
+          +    "node_modules/ms": {
+          +      "version": "2.1.3",
+          +      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+          +      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+          +      "license": "MIT"
+          +    },
+               "node_modules/npm-run-path": {
+                 "version": "4.0.1",
+                 "resolved": "https://registry.npmjs.org/npm-run-path/-/npm-run-path-4.0.1.tgz",
+          @@ -273,6 +403,32 @@
+                 "engines": {
+                   "node": ">= 4"
+                 }
+          +    },
+          +    "node_modules/safe-buffer": {
+          +      "version": "5.2.1",
+          +      "resolved": "https://registry.npmjs.org/safe-buffer/-/safe-buffer-5.2.1.tgz",
+          +      "integrity": "sha512-rp3So07KcdmmKbGvgaNxQSJr7bGVSVk5S9Eq1F+ppbRo70+YeaDxkw5Dd8NPN+GD6bjnYm2VuPuCXmpuYvmCXQ==",
+          +      "funding": [
+          +        {
+          +          "type": "github",
+          +          "url": "https://github.com/sponsors/feross"
+          +        },
+          +        {
+          +          "type": "patreon",
+          +          "url": "https://www.patreon.com/feross"
+          +        },
+          +        {
+          +          "type": "consulting",
+          +          "url": "https://feross.org/support"
+          +        }
+          +      ],
+          +      "license": "MIT"
+          +    },
+          +    "node_modules/safer-buffer": {
+          +      "version": "2.1.2",
+          +      "resolved": "https://registry.npmjs.org/safer-buffer/-/safer-buffer-2.1.2.tgz",
+          +      "integrity": "sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==",
+          +      "license": "MIT"
+               },
+               "node_modules/shebang-command": {
+                 "version": "2.0.0",
+          @@ -337,6 +493,25 @@
+                   "node": ">=18.17"
+                 }
+               },
+          +    "node_modules/web-push": {
+          +      "version": "3.6.7",
+          +      "resolved": "https://registry.npmjs.org/web-push/-/web-push-3.6.7.tgz",
+          +      "integrity": "sha512-OpiIUe8cuGjrj3mMBFWY+e4MMIkW3SVT+7vEIjvD9kejGUypv8GPDf84JdPWskK8zMRIJ6xYGm+Kxr8YkPyA0A==",
+          +      "license": "MPL-2.0",
+          +      "dependencies": {
+          +        "asn1.js": "^5.3.0",
+          +        "http_ece": "1.2.0",
+          +        "https-proxy-agent": "^7.0.0",
+          +        "jws": "^4.0.0",
+          +        "minimist": "^1.2.5"
+          +      },
+          +      "bin": {
+          +        "web-push": "src/cli.js"
+          +      },
+          +      "engines": {
+          +        "node": ">= 16"
+          +      }
+          +    },
+               "node_modules/which": {
+                 "version": "2.0.2",
+                 "resolved": "https://registry.npmjs.org/which/-/which-2.0.2.tgz",
+          RIN_DEPS_PATCH
+          target_test() {
+            node --test --test-reporter=tap tests/rin-production-sdks.test.js
+          }
+          if git apply --reverse --check "$temp/test.patch" "$temp/deps.patch" 2>/dev/null; then
+            npm ci --ignore-scripts
+            target_test
+            exit 0
+          fi
+          git apply --check "$temp/test.patch" "$temp/deps.patch"
+          npm ci --ignore-scripts
+          git apply "$temp/test.patch"
+          if target_test > "$temp/red.log" 2>&1; then
+            echo 'Missing push SDK regression did not reproduce.' >&2
+            exit 1
+          fi
+          cat "$temp/red.log"
+          grep -F 'requires undeclared web-push' "$temp/red.log"
+          grep -F "Cannot find package 'web-push'" "$temp/red.log"
+          git apply "$temp/deps.patch"
+          npm ci --ignore-scripts
+          target_test
+          npm run check
+          git add -- package.json package-lock.json tests/rin-production-sdks.test.js
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Restore Web Push dependency and verify server imports'
+          git push origin HEAD:refs/heads/main
+          printf 'Verified and pushed: %s\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
