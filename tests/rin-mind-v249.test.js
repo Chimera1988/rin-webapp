@@ -208,3 +208,34 @@ test('v2.4.9 parser rejects a hallucinated symbol id that was not offered as a c
   assert.equal(parsed.mind.sharedSymbolId, null);
   assert.equal(parsed.mind.sharedSymbolExpression, 'none');
 });
+
+test('Ordinary Kitsune answers a handed-over turn with her own move', () => {
+  const userText = 'Ну что, моя Китсуне, твой ход. Попробуй меня удивить 😏';
+  const sharedSymbolState = inspect({ userText });
+  const state = { userText, sharedSymbolState, ordinaryConversation: true };
+  const { dynamicSystem } = buildRinMindPrompt({ profile, state });
+  const guidance = dynamicSystem.split('\n').find(line => line.includes('СЛЕДУЮЩИЙ ХОД КИТСУНЕ'));
+  assert.ok(guidance, 'missing Kitsune initiative guidance');
+  assert.match(guidance, /сделай один конкретный ход прямо сейчас/iu);
+  assert.match(guidance, /не возвращай ход пользователю/iu);
+  assert.match(guidance, /не повторяй прежнюю шутку/iu);
+});
+
+test('Kitsune initiative does not override other modes, a pause, or a formal game', () => {
+  const userText = 'Китсуне, твой ход 😉';
+  const sharedSymbolState = inspect({ userText });
+  const state = { userText, sharedSymbolState, ordinaryConversation: true };
+  const bareAlias = 'Доброй ночи, моя Китсуне)';
+  const ordinaryHandoff = 'Твой ход';
+  for (const [label, args] of [
+    ['Dialogue', { state, dialogueInMessages: true }],
+    ['Freedom', { state, dialogueInMessages: true, experimentStyle: 'lean' }],
+    ['no handoff', { state: { ...state, userText: bareAlias, sharedSymbolState: inspect({ userText: bareAlias }) } }],
+    ['no relevant symbol', { state: { ...state, userText: ordinaryHandoff, sharedSymbolState: inspect({ userText: ordinaryHandoff }) } }],
+    ['space', { state: { ...state, behaviorState: { space: { strong: true } } } }],
+    ['word chain', { state: { ...state, gameSession: { type: 'word_chain' } } }],
+    ['scheduled', { state, trigger: { type: 'scheduled' } }]
+  ]) {
+    assert.doesNotMatch(buildRinMindPrompt({ profile, ...args }).dynamicSystem, /СЛЕДУЮЩИЙ ХОД КИТСУНЕ/u, label);
+  }
+});
